@@ -1,0 +1,17 @@
+/// Prints how long something took: the median, the slow 1 % and the slowest.
+namespace vein.stats
+
+priv fn ms(ns: u64) -> str {
+    let us = ns / 1_000
+    let rest = us % 1_000
+    "${us / 1_000}.${rest / 100}${rest / 10 % 10}${rest % 10} ms"
+}
+
+pub fn report(name: str, mut ns: Vec<u64>) needs { std.sys.Stdio } {
+    if ns.is_empty() { return }
+    ns.sort()
+    let n = ns.len()
+    std.sys.Stdio.eprintln("$name: median ${ms(ns[n / 2])}, p99 ${ms(ns[n * 99 / 100])}, max ${ms(ns[n - 1])} (n=$n)")
+}
+
+pub fn once(name: str, ns: u64) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$name: ${ms(ns)}") }

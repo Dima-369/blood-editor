@@ -1,0 +1,5 @@
+.blood/
+out/
+*.png
+/vein
+/cells

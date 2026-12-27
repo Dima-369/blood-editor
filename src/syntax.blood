@@ -1,0 +1,63 @@
+/// Colors of one line, from a tiny lexer which looks at nothing but that line: good
+/// enough for most languages and independent of the size of the file.
+namespace vein.syntax
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Plain, Word, Text, Number, Comment, Mark }
+
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64, pub kind: Kind }
+
+pub fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+const WORDS: [str; 62] = [
+    "abstract", "async", "await", "break", "case", "catch", "class", "const", "continue", "def", "default", "do",
+    "else", "enum", "export", "extends", "fails", "false", "final", "finally", "fn", "for", "from", "fun", "func",
+    "function", "if", "impl", "import", "in", "interface", "is", "let", "loop", "match", "move", "mut", "namespace",
+    "needs", "new", "nil", "null", "object", "override", "package", "priv", "private", "provide", "pub", "public",
+    "return", "static", "struct", "test", "this", "true", "try", "type", "val", "var", "when", "while",
+]
+
+priv fn is_keyword(word: [u8]) -> bool {
+    if word.len() < 2 || word.len() > 9 { return false }
+    for i in 0..WORDS.len() {
+        if WORDS[i].len() == word.len() && std.bytes.starts_with(word, WORDS[i]) { return true }
+    }
+    false
+}
+
+pub fn spans(data: [u8], mut out: Vec<Span>) {
+    out.clear()
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let c = data[i]
+        let start = i
+        let kind: Kind = .Plain
+        if c == ' ' || c == '\t' {
+            i += 1
+            continue
+        }
+        if (c == '/' && i + 1 < n && data[i + 1] == '/') || (c == '#' && (i + 1 == n || data[i + 1] == ' ' || data[i + 1] == '!')) {
+            i = n
+            kind = .Comment
+        } else if c == '"' || c == '\'' || c == '`' {
+            i += 1
+            while i < n && data[i] != c { i += if data[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, n)
+            kind = .Text
+        } else if c >= '0' && c <= '9' {
+            while i < n && (is_word(data[i]) || (data[i] == '.' && i + 1 < n && data[i + 1] >= '0' && data[i + 1] <= '9')) { i += 1 }
+            kind = .Number
+        } else if is_word(c) {
+            while i < n && is_word(data[i]) { i += 1 }
+            if is_keyword(data[start..i]) { kind = .Word }
+        } else {
+            i += 1
+            kind = .Mark
+        }
+        out.push(Span { from: start, to: i, kind })
+    }
+}

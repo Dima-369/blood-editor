@@ -1,0 +1,48 @@
+/// A critically damped spring as a formula of time: nothing has to be stepped per frame, and a new
+/// target takes over the position and the speed of the moment. `f64`, since a file with millions
+/// of lines is taller than the pixels an `f32` can tell apart.
+namespace vein.glide
+
+@derive(Copy)
+pub struct Glide {
+    pub to: f64 = 0.0
+    priv from: f64 = 0.0
+    priv speed: f64 = 0.0
+    priv start: u64 = 0
+    pub rate: f64 = 24.0
+}
+
+pub fn Glide.new(rate: f64) -> Glide { Glide { rate } }
+
+priv fn Glide.age(g: Glide, now: u64) -> f64 {
+    if now <= g.start { 0.0 } else { (now - g.start).to_f64() / 1.0e9 }
+}
+
+pub fn Glide.at(g: Glide, now: u64) -> f64 {
+    let t = g.age(now)
+    let d = g.from - g.to
+    g.to + (d + (g.speed + g.rate * d) * t) * std.f64.exp(-g.rate * t)
+}
+
+pub fn Glide.speed_at(g: Glide, now: u64) -> f64 {
+    let t = g.age(now)
+    let d = g.from - g.to
+    let c = g.speed + g.rate * d
+    (c - g.rate * (d + c * t)) * std.f64.exp(-g.rate * t)
+}
+
+pub fn Glide.aim(mut g: Glide, to: f64, now: u64) {
+    if to == g.to { return }
+    let from = g.at(now)
+    let speed = g.speed_at(now)
+    g.from = from
+    g.speed = speed
+    g.to = to
+    g.start = now
+}
+
+pub fn Glide.jump(mut g: Glide, to: f64) {
+    g.from = to
+    g.to = to
+    g.speed = 0.0
+}

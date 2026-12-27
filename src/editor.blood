@@ -1,0 +1,191 @@
+/// Caret, selection, editing and undo on a `Buffer`, without anything about the window.
+namespace vein.editor
+
+const UNDO_MAX: u64 = 2_000
+
+priv struct Change { at: u64, removed: Vec<u8>, inserted: Vec<u8>, caret: u64, anchor: u64 }
+
+pub struct Editor {
+    pub text: vein.buffer.Buffer = vein.buffer.Buffer.new()
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub face: vein.face.Face = vein.face.Face.fixed(8.0)
+    /// The x up and down try to return to.
+    priv goal: Option<f64> = .None
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    /// Typing goes on in the last change until the caret moves.
+    priv typing: bool = false
+    pub dirty: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Step { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Start, End }
+
+pub fn Editor.open(data: [u8]) -> Editor { Editor { text: vein.buffer.Buffer.from_bytes(data) } }
+
+pub fn Editor.selection(e: Editor) -> (u64, u64) {
+    if e.caret < e.anchor { (e.caret, e.anchor) } else { (e.anchor, e.caret) }
+}
+
+pub fn Editor.line(e: Editor) -> u64 { e.text.line_of(e.caret) }
+
+pub fn Editor.line_bytes(e: Editor, line: u64) -> Vec<u8> { e.text.slice(e.text.line_start(line), e.text.line_end(line)) }
+
+/// Where the caret is, in points from the start of its line.
+pub fn Editor.caret_x(e: Editor) -> f64 {
+    let start = e.text.line_start(e.line())
+    e.face.x_of(e.text.slice(start, e.caret), e.caret - start)
+}
+
+/// The place in the text nearest to `x` in `line`.
+pub fn Editor.offset(e: Editor, line: u64, x: f64) -> u64 {
+    let row = std.num.min(line, e.text.lines() - 1)
+    e.text.line_start(row) + e.face.byte_at(e.line_bytes(row), x)
+}
+
+pub fn Editor.place(mut e: Editor, to: u64, extend: bool) {
+    e.caret = std.num.min(to, e.text.len())
+    if !extend { e.anchor = e.caret }
+    e.goal = .None
+    e.typing = false
+}
+
+priv fn Editor.before(e: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && at - i < 4 && (e.text.byte(i) & 0xC0) == 0x80 { i -= 1 }
+    i
+}
+
+priv fn Editor.after(e: Editor, at: u64) -> u64 {
+    let n = e.text.len()
+    if at >= n { return n }
+    let i = at + 1
+    while i < n && i - at < 4 && (e.text.byte(i) & 0xC0) == 0x80 { i += 1 }
+    i
+}
+
+pub fn Editor.target(e: Editor, step: Step) -> u64 {
+    let at = e.caret
+    let n = e.text.len()
+    match step {
+        .Left => e.before(at)
+        .Right => e.after(at)
+        .WordLeft => {
+            while at > 0 && !vein.syntax.is_word(e.text.byte(at - 1)) { at -= 1 }
+            while at > 0 && vein.syntax.is_word(e.text.byte(at - 1)) { at -= 1 }
+            at
+        }
+        .WordRight => {
+            while at < n && !vein.syntax.is_word(e.text.byte(at)) { at += 1 }
+            while at < n && vein.syntax.is_word(e.text.byte(at)) { at += 1 }
+            at
+        }
+        .LineStart => {
+            let start = e.text.line_start(e.line())
+            let i = start
+            while i < n && (e.text.byte(i) == ' ' || e.text.byte(i) == '\t') { i += 1 }
+            if at == i { start } else { i }
+        }
+        .LineEnd => e.text.next_break(at)
+        .Start => 0
+        .End => n
+    }
+}
+
+pub fn Editor.move_by(mut e: Editor, step: Step, extend: bool) {
+    let (from, to) = e.selection()
+    if from != to && !extend && (step == .Left || step == .Right) {
+        e.place(if step == .Left { from } else { to }, false)
+        return
+    }
+    let at = e.target(step)
+    e.place(at, extend)
+}
+
+pub fn Editor.move_lines(mut e: Editor, delta: i64, extend: bool) {
+    let line = e.line().to_i64()
+    let goal = e.goal ?? e.caret_x()
+    let last = e.text.lines().to_i64() - 1
+    let to = std.num.clamp(line + delta, 0, last)
+    let at = if line + delta < 0 { 0 } else if line + delta > last { e.text.len() } else { e.offset(to.to_u64(), goal) }
+    e.place(at, extend)
+    e.goal = .Some(goal)
+}
+
+/// Replaces `from..to`, the only way the text changes apart from undo and redo.
+priv fn Editor.change(mut e: Editor, from: u64, to: u64, text: [u8], typed: bool) {
+    if from == to && text.is_empty() { return }
+    e.redo.clear()
+    let count = e.undo.len()
+    let joins = typed && e.typing && from == to && count > 0
+        && e.undo[count - 1].at + e.undo[count - 1].inserted.len() == from
+    if joins {
+        e.undo[count - 1].inserted.push_bytes(text)
+    } else {
+        let inserted: Vec<u8> = []
+        inserted.push_bytes(text)
+        e.undo.push(Change { at: from, removed: e.text.slice(from, to), inserted: move inserted, caret: e.caret, anchor: e.anchor })
+        if e.undo.len() > UNDO_MAX { e.undo.drop_front(UNDO_MAX / 4) }
+    }
+    e.text.replace(from, to, text)
+    e.place(from + text.len(), false)
+    e.typing = typed
+    e.dirty = true
+}
+
+pub fn Editor.insert(mut e: Editor, text: [u8], typed: bool) {
+    let (from, to) = e.selection()
+    e.change(from, to, text, typed)
+}
+
+/// A new line with the indentation of the current one.
+pub fn Editor.insert_line(mut e: Editor) {
+    let (from, _) = e.selection()
+    let start = e.text.line_start(e.text.line_of(from))
+    let text: Vec<u8> = ['\n']
+    let i = start
+    while i < from && (e.text.byte(i) == ' ' || e.text.byte(i) == '\t') {
+        text.push(e.text.byte(i))
+        i += 1
+    }
+    e.insert(text, false)
+}
+
+/// Deletes the selection, or up to where `step` leads.
+pub fn Editor.delete(mut e: Editor, step: Step) {
+    let (from, to) = e.selection()
+    if from == to {
+        let at = e.target(step)
+        from = std.num.min(at, e.caret)
+        to = std.num.max(at, e.caret)
+    }
+    e.change(from, to, b"", false)
+}
+
+pub fn Editor.undo_step(mut e: Editor) {
+    let c = e.undo.pop() catch { NotFound {} => return }
+    e.text.replace(c.at, c.at + c.inserted.len(), c.removed)
+    e.place(c.caret, false)
+    e.anchor = c.anchor
+    e.dirty = true
+    e.redo.push(move c)
+}
+
+pub fn Editor.redo_step(mut e: Editor) {
+    let c = e.redo.pop() catch { NotFound {} => return }
+    e.text.replace(c.at, c.at + c.removed.len(), c.inserted)
+    e.place(c.at + c.inserted.len(), false)
+    e.dirty = true
+    e.undo.push(move c)
+}
+
+pub fn Editor.select_word(mut e: Editor) {
+    let from = e.caret
+    let to = e.caret
+    while from > 0 && vein.syntax.is_word(e.text.byte(from - 1)) { from -= 1 }
+    while to < e.text.len() && vein.syntax.is_word(e.text.byte(to)) { to += 1 }
+    e.place(from, false)
+    e.place(to, true)
+}

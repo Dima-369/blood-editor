@@ -1,0 +1,96 @@
+/// `vein FILE --bench`: the work a user waits for, on a real file. Frames are drawn offscreen, so
+/// the numbers are the time of the CPU and don't wait for the screen.
+namespace vein
+
+const ROUNDS: u64 = 1_000
+
+priv fn frame(mut s: vein.app.App, mut sh: ui.Window, mut w: ui.Scene<vein.app.Msg>) needs { ui.WindowHost } {
+    learn(mut s, sh, w.now_ns)
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, vein.paint.draw)
+    let _ = sh.present_offscreen(mut w, kind, true)
+}
+
+priv fn bench(path: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let data = load(path)
+    let read = std.sys.Clock.now()
+    let s = vein.app.App.new(data, path)
+    vein.stats.once("read file", read - start)
+    vein.stats.once("build buffer", std.sys.Clock.now() - read)
+    let sh = open_window("vein bench")
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    set_face(mut s, sh)
+    s.follow(0, true, true)
+    let w = ui.Scene.open<vein.app.Msg>(64, W, H)
+    frame(mut s, mut sh, mut w)
+    vein.stats.once("start to first frame", std.sys.Clock.now() - start)
+    std.sys.Stdio.eprintln("${s.ed.text.len()} bytes, ${s.ed.text.lines()} lines")
+
+    check_widths(mut s, sh)
+    let scroll: Vec<u64> = []
+    let jump: Vec<u64> = []
+    let far = s.max_scroll()
+    for i in 0..ROUNDS {
+        let a = std.sys.Clock.now()
+        s.scroll_to(i.to_f64() * 37.0, 0, true)
+        frame(mut s, mut sh, mut w)
+        let b = std.sys.Clock.now()
+        s.scroll_to(far * ((i * 7_919) % 1_000).to_f64() / 1_000.0, 0, true)
+        frame(mut s, mut sh, mut w)
+        scroll.push(b - a)
+        jump.push(std.sys.Clock.now() - b)
+    }
+    vein.stats.report("frame while scrolling", mut scroll)
+    vein.stats.report("frame after a jump", mut jump)
+
+    let typing: Vec<u64> = []
+    let whole: Vec<u64> = []
+    s.ed.place(s.ed.text.len() / 2, false)
+    for _ in 0..ROUNDS {
+        let a = std.sys.Clock.now()
+        s.ed.insert(b"x", true)
+        s.follow(0, true, true)
+        typing.push(std.sys.Clock.now() - a)
+        frame(mut s, mut sh, mut w)
+        whole.push(std.sys.Clock.now() - a)
+    }
+    vein.stats.report("type in the middle, edit", mut typing)
+    vein.stats.report("type in the middle, with frame", mut whole)
+
+    let a = std.sys.Clock.now()
+    let _ = s.ed.text.find("no such text in here", 0)
+    let b = std.sys.Clock.now()
+    vein.stats.once("search the whole file", b - a)
+    s.ed.place(0, false)
+    s.ed.place(s.ed.text.len(), true)
+    s.ed.delete(.Left)
+    let c = std.sys.Clock.now()
+    s.ed.undo_step()
+    vein.stats.once("delete everything", c - b)
+    vein.stats.once("undo that", std.sys.Clock.now() - c)
+    0
+}
+
+/// The widths of the characters have to add up to the width of the whole line, in both fonts.
+priv fn check_widths(mut s: vein.app.App, sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    for prose in [false, true] {
+        s.proportional = prose
+        let a = std.sys.Clock.now()
+        set_face(mut s, sh)
+        vein.stats.once("measure the font", std.sys.Clock.now() - a)
+        let slot = if prose { vein.paint.FACE_PROSE } else { vein.paint.FACE_CODE }
+        let worst: f64 = 0.0
+        for line in 0..std.num.min(s.ed.text.lines(), 2_000) {
+            let data = s.ed.line_bytes(line)
+            if std.bytes.find_non_ascii(data, 0, data.len()) < data.len() || std.bytes.find_byte(data, 0, data.len(), '\t') < data.len() { continue }
+            let whole = sh.measure_text(std.text.from_utf8_lossy(data), s.size.to_f32(), slot, "").to_f64()
+            worst = std.num.max(worst, (whole - s.ed.face.x_of(data, data.len())).abs())
+        }
+        let name = if prose { "proportional" } else { "monospace" }
+        std.sys.Stdio.eprintln("widths, $name: at most ${(worst * 1000.0).to_u64()} thousandths of a point off")
+    }
+    s.proportional = false
+    set_face(mut s, sh)
+}

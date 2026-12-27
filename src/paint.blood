@@ -1,0 +1,275 @@
+/// Draws the window. Only the lines on the screen are read from the text, so a frame costs the same
+/// for a file of 1 KB and one of 100 MB.
+namespace vein.paint
+
+const PUMP: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.8, bounce: 0.0 }, exit: motion.Spring { duration: 0.8, bounce: 0.0 },
+}
+/// A longer line is cut, nobody reads 64 KB sideways.
+const LINE_MAX: u64 = 65_536
+const MAP_BYTES: u64 = 262_144
+pub const FACE_PROSE: u8 = 16
+pub const FACE_CODE: u8 = 17
+
+const BG: u32 = 0x120E12
+const BAR: u32 = 0x1B151B
+const INK: u32 = 0xDDD3D6
+const DIM: u32 = 0x6E5F68
+const RED: u32 = 0xF0435A
+const EMBER: u32 = 0xFFB05C
+
+priv fn rgb(c: u32, a: f64) -> ui.Color { ui.Color.from_rgb(c, a.to_f32()) }
+
+priv fn ink(kind: vein.syntax.Kind) -> u32 {
+    match kind {
+        .Plain => INK
+        .Word => 0xFF7A8A
+        .Text => 0xC9D98A
+        .Number => 0xFFB05C
+        .Comment => 0x7D6B75
+        .Mark => 0xA594A0
+    }
+}
+
+priv fn rect(x: f64, y: f64, w: f64, h: f64) -> ui.Rect { ui.Rect.new(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()) }
+
+priv fn fill(mut v: ui.View<vein.app.Msg>, at: ui.Rect, color: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill: color, radius })
+}
+
+priv fn write(mut v: ui.View<vein.app.Msg>, text: str, x: f64, y: f64, w: f64, h: f64, color: ui.Color, font: ui.Font) {
+    let _ = v.paint_text(text, ui.PaintText { at: rect(x, y, w, h), color, font })
+}
+
+priv fn font_of(s: vein.app.App) -> ui.Font {
+    ui.Font { size_pt: s.size.to_f32(), face: if s.proportional { FACE_PROSE } else { FACE_CODE }, explicit_face: true }
+}
+
+/// One line of text, a run per color. A run with other characters than ASCII is split into them,
+/// they may come from another font.
+priv fn draw_line(mut v: ui.View<vein.app.Msg>, s: vein.app.App, data: [u8], mut spans: Vec<vein.syntax.Span>, y: f64, side: f64, font: ui.Font) {
+    vein.syntax.spans(data, mut spans)
+    let left = vein.app.GUTTER - side
+    let right = s.w - vein.app.MAP_W
+    let h = s.row_h()
+    let x: f64 = 0.0
+    let at: u64 = 0
+    let before: u32 = 0
+    for sp in spans {
+        while at < sp.from {
+            let c = vein.face.char_at(data, at)
+            x += s.ed.face.advance(before, c, x)
+            before = c.code
+            at += c.len
+        }
+        let color = rgb(ink(sp.kind), 1.0)
+        while at < sp.to {
+            let start = at
+            let from_x = x
+            while at < sp.to && data[at] < 128 && data[at] != '\t' {
+                let code = data[at].to_u32()
+                x += s.ed.face.advance(before, vein.face.Char { code, len: 1 }, x)
+                before = code
+                at += 1
+            }
+            if at == start {
+                let c = vein.face.char_at(data, at)
+                x += s.ed.face.advance(before, c, x)
+                before = c.code
+                at = std.num.min(at + c.len, data.len())
+                if c.code == '\t' { continue }
+            }
+            if left + from_x > right { return }
+            if left + x > 0.0 {
+                write(mut v, std.text.from_utf8_lossy(data[start..at]), left + from_x, y, x - from_x + 8.0, h, color, font)
+            }
+        }
+    }
+}
+
+priv fn draw_selection(mut v: ui.View<vein.app.Msg>, s: vein.app.App, data: [u8], start: u64, y: f64, side: f64) {
+    let (from, to) = s.ed.selection()
+    let end = start + data.len()
+    if from == to || from > end || to < start { return }
+    let a = s.ed.face.x_of(data, if from > start { from - start } else { 0 })
+    let b = if to > end { s.ed.face.x_of(data, data.len()) + 6.0 } else { s.ed.face.x_of(data, to - start) }
+    fill(mut v, rect(vein.app.GUTTER - side + a, y, b - a, s.row_h()), rgb(RED, 0.28), 3.0)
+}
+
+priv fn draw_matches(mut v: ui.View<vein.app.Msg>, s: vein.app.App, data: [u8], needle: str, y: f64, side: f64) {
+    if needle.is_empty() || data.len() < needle.len() { return }
+    let line = vein.buffer.Buffer.from_bytes(data)
+    let at: u64 = 0
+    while line.find(needle, at) is .Some(hit) {
+        let a = s.ed.face.x_of(data, hit)
+        let b = s.ed.face.x_of(data, hit + needle.len())
+        fill(mut v, rect(vein.app.GUTTER - side + a - 1.0, y + 1.0, b - a + 2.0, s.row_h() - 2.0), rgb(EMBER, 0.1), 3.0)
+        at = hit + needle.len()
+    }
+}
+
+priv fn draw_text(mut v: ui.View<vein.app.Msg>, s: vein.app.App, scroll: f64, side: f64) {
+    let h = s.row_h()
+    let font = font_of(s)
+    let first = std.num.max(0.0, std.f64.floor((scroll - vein.app.PAD) / h)).to_u64()
+    let lines = s.ed.text.lines()
+    let count = (s.page_h() / h).to_u64() + 2
+    let start = s.ed.text.line_start(first)
+    let needle = if s.finding { std.text.ascii_lower_str(s.query) } else { "" }
+    let spans: Vec<vein.syntax.Span> = []
+    let data: Vec<u8> = []
+    let caret_line = s.ed.line()
+    for line in first..std.num.min(first + count, lines) {
+        let end = s.ed.text.next_break(start)
+        let y = line.to_f64() * h - scroll + vein.app.PAD
+        data.clear()
+        s.ed.text.read(start, std.num.min(end, start + LINE_MAX), mut data)
+        draw_selection(mut v, s, data, start, y, side)
+        draw_matches(mut v, s, data, needle, y, side)
+        draw_line(mut v, s, data, mut spans, y, side, font)
+        start = end + 1
+    }
+    // The numbers cover text which is scrolled to the side.
+    if side > 0.0 { fill(mut v, rect(0.0, 0.0, vein.app.GUTTER - 6.0, s.page_h()), rgb(BG, 1.0), 0.0) }
+    let small = ui.Font { size_pt: (s.size - 2.0).to_f32(), face: ui.FACE_TABULAR_MONO, explicit_face: true, align: .Right }
+    for line in first..std.num.min(first + count, lines) {
+        let y = line.to_f64() * h - scroll + vein.app.PAD
+        let near = line == caret_line
+        write(mut v, "${line + 1}", 0.0, y + 1.0, vein.app.GUTTER - 16.0, h, rgb(if near { RED } else { DIM }, 1.0), small)
+    }
+}
+
+/// The lines around the visible ones, 2 points high each.
+priv fn draw_map(mut v: ui.View<vein.app.Msg>, s: vein.app.App, scroll: f64) {
+    let left = s.w - vein.app.MAP_W
+    fill(mut v, rect(left, 0.0, vein.app.MAP_W, s.page_h()), rgb(BAR, 1.0), 0.0)
+    let (top, fits) = s.map_range(scroll)
+    let first = top.to_u64()
+    let begin = s.ed.text.line_start(first)
+    let data: Vec<u8> = []
+    s.ed.text.read(begin, begin + MAP_BYTES, mut data)
+    let y = (first.to_f64() - top) * vein.app.MAP_ROW
+    let i: u64 = 0
+    let row: u64 = 0
+    let rows = fits.to_u64() + 1
+    while i < data.len() && row < rows {
+        let end = std.bytes.find_byte(data, i, data.len(), '\n')
+        let a = i
+        while a < end && (data[a] == ' ' || data[a] == '\t') { a += 1 }
+        if a < end {
+            let x = std.num.min(a - i, 80).to_f64() * 0.8
+            let w = std.num.min((end - a).to_f64() * 0.8, vein.app.MAP_W - 12.0 - x)
+            let c = data[a]
+            let color = if c == '/' || c == '#' { 0x7D6B75 } else { 0xC9A3AD }
+            if w > 0.0 { fill(mut v, rect(left + 8.0 + x, y + row.to_f64() * vein.app.MAP_ROW, w, 1.2), rgb(color, 0.55), 0.0) }
+        }
+        i = end + 1
+        row += 1
+    }
+    let h = s.page_h() / s.row_h() * vein.app.MAP_ROW
+    let at = (scroll / s.row_h() - top) * vein.app.MAP_ROW
+    fill(mut v, rect(left, at, vein.app.MAP_W, std.num.max(h, 12.0)), rgb(RED, 0.16), 2.0)
+}
+
+/// The caret is the area between a fast and a slow spring, so it stretches on its way.
+priv fn draw_caret(mut v: ui.View<vein.app.Msg>, s: vein.app.App, scroll: f64, side: f64, now: u64) {
+    let dx = vein.app.GUTTER - side
+    let dy = vein.app.PAD - scroll + 1.0
+    let hx = s.head_x.at(now) + dx
+    let hy = s.head_y.at(now) + dy
+    let tx = s.tail_x.at(now) + dx
+    let ty = s.tail_y.at(now) + dy
+    let h = s.row_h() - 2.0
+    if hy < -400.0 && ty < -400.0 { return }
+    let color = rgb(RED, 1.0)
+    let far = (hx - tx).abs() + (hy - ty).abs() > 1.5
+    if far {
+        let faint = rgb(RED, 0.15)
+        // Corners which span the area for each direction of the way.
+        let (ay, by): (f64, f64) = if (hx >= tx) == (hy >= ty) { (h, 0.0) } else { (0.0, h) }
+        let (ax, bx): (f64, f64) = if hx >= tx { (0.0, 2.0) } else { (2.0, 0.0) }
+        v.tris([
+            tri(hx + ax, hy + ay, hx + bx, hy + by, tx + ax, ty + ay, color, color, faint),
+            tri(hx + bx, hy + by, tx + ax, ty + ay, tx + bx, ty + by, color, faint, faint),
+        ])
+    }
+    fill(mut v, rect(hx, hy, 2.0, h), color, 1.0)
+}
+
+priv fn tri(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, a: ui.Color, b: ui.Color, c: ui.Color) -> ui.engine.TriInst {
+    ui.engine.tri_inst(ax.to_f32(), ay.to_f32(), bx.to_f32(), by.to_f32(), cx.to_f32(), cy.to_f32(), a, b, c, 1.0, 0, 0)
+}
+
+priv fn draw_sparks(mut v: ui.View<vein.app.Msg>, s: vein.app.App, scroll: f64, side: f64, now: u64) {
+    for p in s.sparks {
+        if now >= p.born + vein.app.SPARK_NS { continue }
+        let t = if now > p.born { (now - p.born).to_f64() / 1.0e9 } else { 0.0 }
+        let left = 1.0 - t * 1.0e9 / vein.app.SPARK_NS.to_f64()
+        let size = 1.0 + 3.0 * left
+        let x = p.x + p.vx * t + vein.app.GUTTER - side
+        let y = p.y + p.vy * t + 330.0 * t * t + vein.app.PAD - scroll
+        fill(mut v, rect(x - size / 2.0, y - size / 2.0, size, size), rgb(if p.hot { RED } else { EMBER }, left), (size / 2.0).to_f32())
+    }
+}
+
+priv fn draw_find(mut v: ui.View<vein.app.Msg>, s: vein.app.App, open: f64) {
+    if open < 0.01 { return }
+    let w: f64 = 340.0
+    let x = s.w - vein.app.MAP_W - w - 16.0
+    let y = 14.0 - (1.0 - open) * 60.0
+    let font = ui.Font { size_pt: 13.0 }
+    let a = std.num.clamp(open, 0.0, 1.0)
+    let at = rect(x, y, w, 38.0)
+    let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(0x2A2029, a), radius: 10.0, border_w: 1.0, border_color: rgb(RED, 0.6 * a) })
+    let shown = if s.query.is_empty() { "Find" } else { s.query.clone() }
+    write(mut v, shown, x + 14.0, y + 10.0, w - 130.0, 20.0, rgb(if s.query.is_empty() { DIM } else { INK }, a), font)
+    write(mut v, s.note, x + w - 112.0, y + 10.0, 98.0, 20.0, rgb(EMBER, a), ui.Font { align: .Right, ..font })
+}
+
+priv fn draw_bar(mut v: ui.View<vein.app.Msg>, s: vein.app.App) {
+    let y = s.page_h()
+    fill(mut v, rect(0.0, y, s.w, vein.app.BAR_H), rgb(BAR, 1.0), 0.0)
+    let font = ui.Font { size_pt: 11.5 }
+    let name = if s.path.is_empty() { "untitled" } else { s.path.clone() }
+    if s.ed.dirty { fill(mut v, rect(12.0, y + 11.0, 6.0, 6.0), rgb(RED, 1.0), 3.0) }
+    write(mut v, name, 26.0, y + 6.0, s.w * 0.45, 18.0, rgb(INK, 1.0), font)
+    let face = if s.proportional { "proportional" } else { "monospace" }
+    let tenth = (s.frame_ms * 100.0).to_u64()
+    let ms = "${tenth / 100}.${tenth / 10 % 10}${tenth % 10}"
+    let mb = s.ed.text.len() / 1_000
+    let info = "line ${s.ed.line() + 1} of ${s.ed.text.lines()}   ${mb} KB   ${face}   ${ms} ms"
+    write(mut v, info, s.w * 0.45, y + 6.0, s.w * 0.55 - 14.0, 18.0, rgb(DIM, 1.0), ui.Font { align: .Right, ..font })
+}
+
+pub fn draw(s: vein.app.App, mut v: ui.View<vein.app.Msg>) {
+    let now = v.now_ns
+    // Asking for a moving number is what makes `ui` draw each frame until everything has landed.
+    let _ = v.spring("pump", s.beat.to_f32(), PUMP)
+    let open = v.spring("find", if s.finding { 1.0 } else { 0.0 }, motion.POP).to_f64()
+    let scroll = s.scroll.at(now)
+    let side = s.side.at(now)
+    let page = v.style(ui.Style { bg: .Some(rgb(BG, 1.0)), clip_children: true })
+    let layer = v.style(ui.Style { clip_children: true })
+    v.stack("page", ui.Box { h: .Fill, style: page }) { mut v =>
+        let glow = s.head_y.at(now) - scroll + vein.app.PAD
+        fill(mut v, rect(0.0, glow, s.w - vein.app.MAP_W, s.row_h()), rgb(RED, 0.07), 0.0)
+        draw_text(mut v, s, scroll, side)
+        v.stack("above", ui.Box { h: .Fill, style: layer }) { mut v =>
+            draw_sparks(mut v, s, scroll, side, now)
+            draw_caret(mut v, s, scroll, side, now)
+            v.stack("chrome", ui.Box { h: .Fill, style: layer }) { mut v =>
+                draw_map(mut v, s, scroll)
+                draw_find(mut v, s, open)
+                draw_bar(mut v, s)
+            }
+        }
+    }
+    v.on_input() { move e =>
+        let at = std.num.max(e.time_ns, now)
+        match e.kind {
+            .Text { .. } | .Key { .. } | .Down { .. } | .Move | .Up { .. } | .Cancel | .Wheel { .. } =>
+                ui.Reply<vein.app.Msg>.Send(vein.app.Msg.Input { ev: e.clone(), now: at })
+            _ => .Pass
+        }
+    }
+}

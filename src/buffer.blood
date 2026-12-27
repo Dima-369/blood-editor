@@ -1,0 +1,209 @@
+/// The text of a file in chunks of a few KB, so that an edit copies one chunk and not the file.
+/// Each chunk knows its newlines, which makes "where does line n start" a walk over the chunks.
+namespace vein.buffer
+
+const CHUNK: u64 = 16_384
+const CHUNK_MAX: u64 = 32_768
+
+pub struct Buffer {
+    priv chunks: Vec<Vec<u8>> = []
+    priv breaks: Vec<u64> = []
+    priv bytes: u64 = 0
+    priv newlines: u64 = 0
+}
+
+@derive(Copy)
+priv struct Spot { chunk: u64, at: u64 }
+
+pub fn Buffer.new() -> Buffer { Buffer {} }
+
+pub fn Buffer.from_bytes(data: [u8]) -> Buffer {
+    let b = Buffer {}
+    let i: u64 = 0
+    while i < data.len() {
+        let end = std.num.min(i + CHUNK, data.len())
+        b.push_chunk(data[i..end])
+        i = end
+    }
+    b
+}
+
+priv fn Buffer.push_chunk(mut b: Buffer, data: [u8]) {
+    let c: Vec<u8> = Vec.with_capacity(data.len())
+    c.push_bytes(data)
+    let n = std.bytes.count_byte(data, '\n')
+    b.chunks.push(move c)
+    b.breaks.push(n)
+    b.bytes += data.len()
+    b.newlines += n
+}
+
+pub fn Buffer.len(b: Buffer) -> u64 { b.bytes }
+
+/// At least one: an empty file has one empty line.
+pub fn Buffer.lines(b: Buffer) -> u64 { b.newlines + 1 }
+
+priv fn Buffer.spot(b: Buffer, offset: u64) -> Spot {
+    let left = offset
+    let last = b.chunks.len()
+    for i in 0..last {
+        let n = b.chunks[i].len()
+        if left < n || (left == n && i + 1 == last) { return Spot { chunk: i, at: left } }
+        left -= n
+    }
+    Spot { chunk: 0, at: 0 }
+}
+
+/// Replaces `from..to` by `text`.
+pub fn Buffer.replace(mut b: Buffer, from: u64, to: u64, text: [u8]) {
+    if b.chunks.is_empty() {
+        let fresh = Buffer.from_bytes(text)
+        b = move fresh
+        return
+    }
+    let a = b.spot(from)
+    let z = b.spot(to)
+    let merged: Vec<u8> = Vec.with_capacity(a.at + text.len() + b.chunks[z.chunk].len() - z.at)
+    merged.push_bytes(b.chunks[a.chunk].view_of()[0..a.at])
+    merged.push_bytes(text)
+    merged.push_bytes(b.chunks[z.chunk].view_of()[z.at..])
+    b.bytes = b.bytes - (to - from) + text.len()
+    if a.chunk == z.chunk && merged.len() <= CHUNK_MAX && !merged.is_empty() {
+        let n = std.bytes.count_byte(merged, '\n')
+        b.newlines = b.newlines - b.breaks[a.chunk] + n
+        b.breaks[a.chunk] = n
+        b.chunks[a.chunk] = move merged
+        return
+    }
+    let pieces = Buffer.from_bytes(merged)
+    let new_breaks: Vec<u64> = Vec.with_capacity(b.breaks.len() + pieces.breaks.len())
+    for i in 0..a.chunk { new_breaks.push(b.breaks[i]) }
+    for n in pieces.breaks { new_breaks.push(n) }
+    for i in (z.chunk + 1)..b.breaks.len() { new_breaks.push(b.breaks[i]) }
+    let old = std.mem.take(mut b.chunks)
+    let kept: Vec<Vec<u8>> = Vec.with_capacity(new_breaks.len())
+    let fresh = std.mem.take(mut pieces.chunks)
+    let i: u64 = 0
+    for c in move old {
+        if i == a.chunk { kept.append_move(std.mem.take(mut fresh)) }
+        if i < a.chunk || i > z.chunk { kept.push(move c) }
+        i += 1
+    }
+    b.chunks = move kept
+    b.breaks = move new_breaks
+    b.newlines = 0
+    for n in b.breaks { b.newlines += n }
+}
+
+/// Appends the bytes of `from..to` to `out`.
+pub fn Buffer.read(b: Buffer, from: u64, to: u64, mut out: Vec<u8>) {
+    let end = std.num.min(to, b.bytes)
+    if from >= end { return }
+    let s = b.spot(from)
+    let left = end - from
+    let i = s.chunk
+    let at = s.at
+    while left > 0 {
+        let n = std.num.min(left, b.chunks[i].len() - at)
+        out.push_bytes(b.chunks[i].view_of()[at..(at + n)])
+        left -= n
+        at = 0
+        i += 1
+    }
+}
+
+pub fn Buffer.slice(b: Buffer, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    b.read(from, to, mut out)
+    out
+}
+
+pub fn Buffer.byte(b: Buffer, offset: u64) -> u8 {
+    if offset >= b.bytes { return 0 }
+    let s = b.spot(offset)
+    b.chunks[s.chunk][s.at]
+}
+
+/// The offset of the first byte of `line`, the end of the text for a line past the last.
+pub fn Buffer.line_start(b: Buffer, line: u64) -> u64 {
+    if line == 0 { return 0 }
+    if line > b.newlines { return b.bytes }
+    let left = line
+    let offset: u64 = 0
+    for i in 0..b.chunks.len() {
+        if b.breaks[i] < left {
+            left -= b.breaks[i]
+            offset += b.chunks[i].len()
+            continue
+        }
+        let data = b.chunks[i].view_of()
+        for k in 0..data.len() {
+            if data[k] == '\n' {
+                left -= 1
+                if left == 0 { return offset + k + 1 }
+            }
+        }
+    }
+    b.bytes
+}
+
+/// The offset of the first newline at or after `from`, or of the end of the text.
+pub fn Buffer.next_break(b: Buffer, from: u64) -> u64 {
+    if from >= b.bytes { return b.bytes }
+    let s = b.spot(from)
+    let base = from - s.at
+    let at = s.at
+    for i in s.chunk..b.chunks.len() {
+        let n = b.chunks[i].len()
+        let k = std.bytes.find_byte(b.chunks[i], at, n, '\n')
+        if k < n { return base + k }
+        base += n
+        at = 0
+    }
+    b.bytes
+}
+
+/// The offset of the newline which ends `line`, or of the end of the text.
+pub fn Buffer.line_end(b: Buffer, line: u64) -> u64 {
+    if line >= b.newlines { b.bytes } else { b.line_start(line + 1) - 1 }
+}
+
+pub fn Buffer.line_of(b: Buffer, offset: u64) -> u64 {
+    if b.chunks.is_empty() { return 0 }
+    let s = b.spot(std.num.min(offset, b.bytes))
+    let line: u64 = 0
+    for i in 0..s.chunk { line += b.breaks[i] }
+    line + std.bytes.count_byte(b.chunks[s.chunk].view_of()[0..s.at], '\n')
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// The first match of `needle` at or after `from`, ignoring the case of ASCII letters.
+/// `needle` has to be lower case already.
+pub fn Buffer.find(b: Buffer, needle: [u8], from: u64) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || from + n > b.bytes { return .None }
+    let s = b.spot(from)
+    let base = from - s.at
+    let at = s.at
+    let first = needle[0]
+    for i in s.chunk..b.chunks.len() {
+        let data = b.chunks[i].view_of()
+        for k in at..data.len() {
+            if lower(data[k]) != first { continue }
+            if k + n <= data.len() {
+                let j: u64 = 1
+                while j < n && lower(data[k + j]) == needle[j] { j += 1 }
+                if j == n { return .Some(base + k) }
+            } else {
+                // The match would cross into the next chunk.
+                let j: u64 = 1
+                while j < n && lower(b.byte(base + k + j)) == needle[j] { j += 1 }
+                if j == n { return .Some(base + k) }
+            }
+        }
+        base += data.len()
+        at = 0
+    }
+    .None
+}

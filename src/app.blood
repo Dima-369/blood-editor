@@ -1,0 +1,301 @@
+/// The state of the window and what an input does to it. Pure: files and the clipboard are asked
+/// for in `wish`, which the loop in `main.blood` fulfils.
+namespace vein.app
+
+pub const GUTTER: f64 = 64.0
+pub const MAP_W: f64 = 92.0
+pub const BAR_H: f64 = 28.0
+pub const PAD: f64 = 10.0
+pub const MAP_ROW: f64 = 2.0
+const SPARKS_MAX: u64 = 160
+pub const SPARK_NS: u64 = 700_000_000
+
+@derive(Copy, Eq)
+pub enum Wish { Nothing, Copy, Cut, Paste, Save, Open, Font }
+
+@derive(Copy)
+pub struct Spark { pub x: f64, pub y: f64, pub vx: f64, pub vy: f64, pub born: u64, pub hot: bool }
+
+pub struct App {
+    pub ed: vein.editor.Editor
+    pub path: str = ""
+    pub wish: Wish = .Nothing
+    pub proportional: bool = false
+    pub size: f64 = 13.0
+    pub w: f64 = 1100.0
+    pub h: f64 = 720.0
+    pub scroll: vein.glide.Glide = vein.glide.Glide.new(20.0)
+    pub side: vein.glide.Glide = vein.glide.Glide.new(20.0)
+    /// The caret in the coordinates of the text: the head runs ahead, the tail follows.
+    pub head_x: vein.glide.Glide = vein.glide.Glide.new(48.0)
+    pub head_y: vein.glide.Glide = vein.glide.Glide.new(48.0)
+    pub tail_x: vein.glide.Glide = vein.glide.Glide.new(22.0)
+    pub tail_y: vein.glide.Glide = vein.glide.Glide.new(22.0)
+    pub sparks: Vec<Spark> = []
+    pub sparkle: bool = true
+    pub finding: bool = false
+    pub query: str = ""
+    pub note: str = ""
+    /// Counts what started a movement, `draw` keeps the frames coming while it changes.
+    pub beat: u64 = 0
+    pub blink_from: u64 = 0
+    priv dice: u64 = 88_172_645_463_325_252
+    priv drag: Drag = .None
+    /// Milliseconds of the last frames, written by the loop.
+    pub frame_ms: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+priv enum Drag { None, Text, Map }
+
+@derive(Eq)
+pub enum Msg { Input { ev: ui.InputEvent, now: u64 } }
+
+pub fn App.new(data: [u8], path: str) -> App {
+    App { ed: vein.editor.Editor.open(data), path: path.clone() }
+}
+
+pub fn App.row_h(s: App) -> f64 { std.f64.floor(s.size * 1.55) }
+pub fn App.page_h(s: App) -> f64 { s.h - BAR_H }
+pub fn App.max_scroll(s: App) -> f64 {
+    std.num.max(0.0, (s.ed.text.lines().to_f64() + 3.0) * s.row_h() + PAD * 2.0 - s.page_h())
+}
+/// The lines the minimap shows and its first one.
+pub fn App.map_range(s: App, scroll: f64) -> (f64, f64) {
+    let fits = s.page_h() / MAP_ROW
+    let lines = s.ed.text.lines().to_f64()
+    let max = s.max_scroll()
+    if lines <= fits || max <= 0.0 { return (0.0, fits) }
+    ((lines - fits) * std.num.clamp(scroll / max, 0.0, 1.0), fits)
+}
+
+priv fn App.random(mut s: App) -> f64 {
+    let x = s.dice
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    s.dice = x
+    (x % 10_000).to_f64() / 10_000.0
+}
+
+/// Sends the caret to its place. `jump` skips the way.
+pub fn App.follow(mut s: App, now: u64, reveal: bool, jump: bool) {
+    let x = s.ed.caret_x()
+    let y = s.ed.line().to_f64() * s.row_h()
+    s.beat += 1
+    s.blink_from = now
+    if jump {
+        s.head_x.jump(x)
+        s.tail_x.jump(x)
+        s.head_y.jump(y)
+        s.tail_y.jump(y)
+    } else {
+        s.head_x.aim(x, now)
+        s.tail_x.aim(x, now)
+        s.head_y.aim(y, now)
+        s.tail_y.aim(y, now)
+    }
+    if !reveal { return }
+    let room = s.row_h() * 3.0
+    let top = s.scroll.to
+    let to = if y - room < top { y - room } else if y + s.row_h() + room > top + s.page_h() { y + s.row_h() + room - s.page_h() } else { top }
+    s.scroll_to(to, now, jump)
+    let wide = s.w - GUTTER - MAP_W - 40.0
+    let left = s.side.to
+    let side = if x < left { std.num.max(0.0, x - 60.0) } else if x > left + wide { x - wide + 60.0 } else { left }
+    if jump { s.side.jump(side) } else { s.side.aim(side, now) }
+}
+
+pub fn App.scroll_to(mut s: App, to: f64, now: u64, jump: bool) {
+    let y = std.num.clamp(to, 0.0, s.max_scroll())
+    s.beat += 1
+    if jump { s.scroll.jump(y) } else { s.scroll.aim(y, now) }
+}
+
+priv fn App.burst(mut s: App, now: u64, count: u64, hot: bool) {
+    if !s.sparkle { return }
+    s.sparks.retain { p => now < p.born + SPARK_NS }
+    let x = s.ed.caret_x()
+    let y = (s.ed.line().to_f64() + 0.6) * s.row_h()
+    for _ in 0..count {
+        if s.sparks.len() >= SPARKS_MAX { return }
+        let vx = (s.random() - 0.5) * 220.0
+        let vy = -40.0 - s.random() * 190.0
+        s.sparks.push(Spark { x, y, vx, vy, born: now, hot })
+    }
+}
+
+/// The place in the text under a point of the page.
+priv fn App.spot(s: App, x: f64, y: f64, now: u64) -> u64 {
+    let line = std.num.max(0.0, (y + s.scroll.at(now) - PAD) / s.row_h()).to_u64()
+    s.ed.offset(line, x - GUTTER + s.side.at(now))
+}
+
+priv fn App.map_to(mut s: App, y: f64, now: u64, jump: bool) {
+    let (first, _) = s.map_range(s.scroll.to)
+    s.scroll_to((first + y / MAP_ROW) * s.row_h() - s.page_h() / 2.0, now, jump)
+}
+
+pub fn App.search(mut s: App, from: u64, now: u64) {
+    let needle = std.text.ascii_lower_str(s.query)
+    let hit = s.ed.text.find(needle, from) ?? (s.ed.text.find(needle, 0) ?? std.u64.MAX)
+    if hit == std.u64.MAX {
+        s.note = if s.query.is_empty() { "" } else { "no match" }
+        return
+    }
+    s.note = "line ${s.ed.text.line_of(hit) + 1}"
+    s.ed.place(hit, false)
+    s.ed.place(hit + s.query.len(), true)
+    s.follow(now, true, false)
+}
+
+priv fn App.on_text(mut s: App, text: str, now: u64) {
+    if s.finding {
+        s.query.push(text)
+        let (from, _) = s.ed.selection()
+        s.search(from, now)
+        return
+    }
+    s.ed.insert(text, true)
+    s.follow(now, true, false)
+    s.burst(now, 5, false)
+}
+
+/// The keys of the search bar, false for one which belongs to the text.
+priv fn App.on_find_key(mut s: App, key: ui.KeyIn, now: u64) -> bool {
+    match key {
+        .Escape => s.finding = false
+        .Enter => s.search(s.ed.caret, now)
+        .Space => s.on_text(" ", now)
+        .Backspace => {
+            let n = s.query.len()
+            if n > 0 {
+                let to = std.text.floor_char_boundary(s.query, n - 1)
+                s.query = std.text.from_utf8_lossy(s.query[0..to])
+            }
+            let (from, _) = s.ed.selection()
+            s.search(from, now)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn App.on_command(mut s: App, ch: u32, shift: bool, now: u64) -> bool {
+    match ch {
+        's' => s.wish = .Save
+        'o' => s.wish = .Open
+        'c' => s.wish = .Copy
+        'x' => s.wish = .Cut
+        'v' => s.wish = .Paste
+        'a' => {
+            s.ed.place(0, false)
+            s.ed.place(s.ed.text.len(), true)
+            s.follow(now, false, false)
+        }
+        'z' | 'Z' => {
+            if shift || ch == 'Z' { s.ed.redo_step() } else { s.ed.undo_step() }
+            s.follow(now, true, false)
+        }
+        'f' => {
+            s.finding = true
+            s.beat += 1
+        }
+        'g' => s.search(s.ed.caret, now)
+        't' => {
+            s.proportional = !s.proportional
+            s.wish = .Font
+        }
+        'e' => s.sparkle = !s.sparkle
+        '+' | '=' => {
+            s.size = std.num.min(s.size + 1.0, 32.0)
+            s.wish = .Font
+        }
+        '-' => {
+            s.size = std.num.max(s.size - 1.0, 8.0)
+            s.wish = .Font
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn App.on_key(mut s: App, key: ui.KeyIn, mods: ui.Mods, now: u64) -> bool {
+    if mods.cmd && key is .Char { ch } { return s.on_command(ch, mods.shift, now) }
+    if s.finding && s.on_find_key(key, now) {
+        s.beat += 1
+        return true
+    }
+    let page = std.f64.floor(s.page_h() / s.row_h()).to_i64() - 2
+    let far = mods.shift
+    match key {
+        .Left => s.ed.move_by(if mods.cmd { .LineStart } else if mods.opt { .WordLeft } else { .Left }, far)
+        .Right => s.ed.move_by(if mods.cmd { .LineEnd } else if mods.opt { .WordRight } else { .Right }, far)
+        .Up => if mods.cmd { s.ed.move_by(.Start, far) } else { s.ed.move_lines(-1, far) }
+        .Down => if mods.cmd { s.ed.move_by(.End, far) } else { s.ed.move_lines(1, far) }
+        .PageUp => s.ed.move_lines(-page, far)
+        .PageDown => s.ed.move_lines(page, far)
+        .Home => s.ed.move_by(.LineStart, far)
+        .End => s.ed.move_by(.LineEnd, far)
+        .Backspace => {
+            s.burst(now, 8, true)
+            s.ed.delete(if mods.cmd { .LineStart } else if mods.opt { .WordLeft } else { .Left })
+        }
+        .Delete => s.ed.delete(if mods.opt { .WordRight } else { .Right })
+        .Enter => s.ed.insert_line()
+        .Tab => s.ed.insert(b"    ", false)
+        .Space => {
+            s.ed.insert(b" ", true)
+            s.burst(now, 3, false)
+        }
+        .Escape => s.ed.place(s.ed.caret, false)
+        _ => return false
+    }
+    s.follow(now, true, false)
+    true
+}
+
+priv fn App.on_down(mut s: App, x: f64, y: f64, clicks: u32, shift: bool, now: u64) {
+    if x > s.w - MAP_W {
+        s.drag = .Map
+        s.map_to(y, now, false)
+        return
+    }
+    s.drag = .Text
+    let at = s.spot(x, y, now)
+    s.ed.place(at, shift)
+    if clicks == 2 { s.ed.select_word() }
+    if clicks > 2 {
+        let line = s.ed.line()
+        s.ed.place(s.ed.text.line_start(line), false)
+        s.ed.place(s.ed.text.line_start(line + 1), true)
+    }
+    s.follow(now, false, false)
+}
+
+pub fn App.input(mut s: App, ev: ui.InputEvent, now: u64) {
+    let x = ev.x.to_f64()
+    let y = ev.y.to_f64()
+    match ev.kind {
+        .Text { text } => s.on_text(text, now)
+        .Key { key, .. } => { let _ = s.on_key(key, ev.mods, now) }
+        .Down { clicks, .. } => s.on_down(x, y, clicks, ev.mods.shift, now)
+        .Move => {
+            if s.drag == .Map { s.map_to(y, now, true) }
+            if s.drag == .Text {
+                let at = s.spot(x, y, now)
+                s.ed.place(at, true)
+                s.follow(now, true, false)
+            }
+        }
+        .Up { .. } => s.drag = .None
+        .Cancel => s.drag = .None
+        .Wheel { dx, dy, precise } => {
+            // A trackpad brings its own momentum, a wheel gets a smooth way.
+            let step = if precise { 1.0 } else { 3.0 }
+            s.scroll_to((if precise { s.scroll.at(now) } else { s.scroll.to }) + dy.to_f64() * step, now, precise)
+            if dx != 0.0 { s.side.jump(std.num.max(0.0, s.side.at(now) + dx.to_f64())) }
+        }
+        _ => {}
+    }
+}

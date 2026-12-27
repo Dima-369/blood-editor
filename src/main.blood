@@ -1,0 +1,187 @@
+/// `vein [FILE] [--proportional]` opens the editor.
+/// `vein FILE --bench` measures, `vein FILE --headless-render OUT.png --frames 20` draws without a window.
+namespace vein
+
+const W: f32 = 1100.0
+const H: f32 = 720.0
+const MEASURE_PT: f32 = 64.0
+
+priv fn on(mut s: vein.app.App, move msg: vein.app.Msg, move cmds: ui.Cmds<vein.app.Msg>) -> ui.Cmds<vein.app.Msg> {
+    match msg { .Input { ev, now } => s.input(ev, now) }
+    cmds
+}
+
+priv fn load(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return [] }
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vein: can't read $path")
+            return []
+        }
+    }
+}
+
+/// Measured large and scaled down, which takes out the rounding.
+priv fn measure(s: vein.app.App, sh: ui.Window, text: str) -> f32 needs { ui.WindowHost } {
+    let slot = if s.proportional { vein.paint.FACE_PROSE } else { vein.paint.FACE_CODE }
+    sh.measure_text(text, MEASURE_PT, slot, "") * (s.size.to_f32() / MEASURE_PT)
+}
+
+priv fn letters(codes: [u32]) -> str {
+    let text = ""
+    for i in 0..codes.len() { std.text.push_char(mut text, std.text.Char.check(codes[i]) ?? '?') }
+    text
+}
+
+priv fn set_face(mut s: vein.app.App, sh: ui.Window) needs { ui.WindowHost } {
+    let face = vein.face.Face.fixed(8.0)
+    for code: u32 in 32..127 { face.set(code, measure(s, sh, letters([code]))) }
+    face.set_tab(face.width('n') * 4.0)
+    if s.proportional {
+        for a: u32 in 32..127 {
+            for b: u32 in 32..127 {
+                let by = measure(s, sh, letters([a, b])) - face.width(a) - face.width(b)
+                if by.abs() > 0.001 { face.set_kern(a, b, by) }
+            }
+        }
+    }
+    s.ed.face = move face
+}
+
+/// Characters beyond ASCII are measured when they come on the screen.
+priv fn learn(mut s: vein.app.App, sh: ui.Window, now: u64) needs { ui.WindowHost } {
+    let first = (s.scroll.at(now) / s.row_h()).to_u64()
+    let start = s.ed.text.line_start(first)
+    let data: Vec<u8> = []
+    for _ in 0..(s.page_h() / s.row_h()).to_u64() + 3 {
+        let end = s.ed.text.next_break(start)
+        s.ed.text.read(start, std.num.min(end, start + 4_096), mut data)
+        start = end + 1
+    }
+    let i: u64 = 0
+    while i < data.len() {
+        i = std.bytes.find_non_ascii(data, i, data.len())
+        if i >= data.len() { return }
+        let c = vein.face.char_at(data, i)
+        if !s.ed.face.knows(c.code) {
+            let w = measure(s, sh, letters([c.code]))
+            s.ed.face.set(c.code, w)
+        }
+        i += c.len
+    }
+}
+
+/// True when the state changed and has to be drawn again.
+priv fn fulfil(mut s: vein.app.App, sh: ui.Window, now: u64) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    let wish = s.wish
+    s.wish = .Nothing
+    match wish {
+        .Nothing => return false
+        .Copy | .Cut => {
+            let (from, to) = s.ed.selection()
+            if from == to { return false }
+            let _ = sh.clipboard_write(std.text.from_utf8_lossy(s.ed.text.slice(from, to)))
+            if wish == .Cut { s.ed.delete(.Left) }
+            s.follow(now, wish == .Cut, false)
+        }
+        .Paste => {
+            if sh.clipboard_read() is .Some(text) {
+                s.ed.insert(text, false)
+                s.follow(now, true, false)
+            }
+        }
+        .Save => save(mut s)
+        .Open => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {}) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("vein: the dialog for files does not open")
+                    .None
+                }
+            }
+            if picked is .Some(paths) && paths.len() > 0 {
+                let face = std.mem.replace(mut s.ed.face, vein.face.Face.fixed(8.0))
+                s.path = paths[0].clone()
+                s.ed = vein.editor.Editor.open(load(paths[0]))
+                s.ed.face = move face
+                s.scroll.jump(0.0)
+                s.follow(now, true, true)
+            }
+        }
+        .Font => {
+            let line = s.scroll.at(now) / s.row_h()
+            set_face(mut s, sh)
+            s.scroll.jump(line * s.row_h())
+            s.follow(now, true, false)
+        }
+    }
+    true
+}
+
+priv fn save(mut s: vein.app.App) needs { std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    if s.path.is_empty() {
+        let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions {}) catch {
+            _ => {
+                std.sys.Stdio.eprintln("vein: the dialog for files does not open")
+                .None
+            }
+        }
+        let .Some(path) = picked else { return }
+        s.path = path.clone()
+    }
+    // Written next to the file and renamed, a full disk can't leave half a file.
+    try {
+        std.sys.Fs.write_atomic(s.path, s.ed.text.slice(0, s.ed.text.len()))?
+        s.ed.dirty = false
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein: can't write ${s.path}") }
+}
+
+priv fn open_window(title: str) -> ui.Window needs { ui.WindowHost } {
+    let sh = ui.Window.open(W, H, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if sh.is_open() {
+        let _ = sh.font(vein.paint.FACE_PROSE, "Avenir Next", 0)
+        let _ = sh.font(vein.paint.FACE_CODE, "Menlo", 0)
+        for f in [vein.paint.FACE_PROSE, vein.paint.FACE_CODE] { let _ = sh.font_features(f, "-liga,-calt,-clig") }
+    }
+    sh
+}
+
+priv fn run(path: str, proportional: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.desktop.Host } {
+    let s = vein.app.App.new(load(path), path)
+    s.proportional = proportional
+    let sh = open_window("vein")
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    set_face(mut s, sh)
+    s.follow(0, true, true)
+    let w = ui.Scene.open<vein.app.Msg>(64, W, H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let text = ui.OutlineText {}
+    let page = ui.key("page")
+    loop {
+        let began = std.sys.Clock.now()
+        let size = w.draft.vp()
+        s.w = size.w.to_f64()
+        s.h = size.h.to_f64()
+        learn(mut s, sh, w.now_ns)
+        let kind = w.step_host_with(s, mut sh, vein.paint.draw)
+        if !(kind is .Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            s.frame_ms = s.frame_ms * 0.9 + (std.sys.Clock.now() - began).to_f64() / 1.0e7
+        }
+        if w.focused() != page { w.input_with(mut s, .Focus { id: page }, vein.paint.draw, on) }
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut(mut ev, 0, 32)
+            sh.poll_inputs_with(16, mut into, mut w, mut s, text, vein.paint.draw, on)
+        }
+        if !open || w.quit { return 0 }
+        if fulfil(mut s, sh, w.now_ns) { w.invalidate() }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        let path = if args.len() > 0 { args[0].clone() } else { "" }
+        if args.len() > 1 && args[1] == "--bench" { bench(path) } else { run(path, args.len() > 1 && args[1] == "--proportional") }
+    }
+}

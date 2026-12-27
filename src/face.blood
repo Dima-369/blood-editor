@@ -1,0 +1,102 @@
+/// The widths of the characters of one font and the kerning of their pairs, measured once. Without
+/// ligatures they add up to the width of a text, which gives the x of a character and the character
+/// at an x without asking the font again, the same for monospace and proportional fonts.
+namespace vein.face
+
+const TAB_SPACES: f32 = 4.0
+
+pub struct Face {
+    priv ascii: Vec<f32>
+    priv others: Map<u32, f32> = Map.new()
+    priv tab: f32
+    /// 128 rows of 128, empty for a font without kerning.
+    priv kern: Vec<f32> = []
+}
+
+/// Every ASCII character as wide as `w`, until `set` says otherwise.
+pub fn Face.fixed(w: f32) -> Face { Face { ascii: Vec.filled(128, w), tab: w * TAB_SPACES } }
+
+pub fn Face.set(mut f: Face, code: u32, w: f32) {
+    if code < 128 { f.ascii[code.to_u64()] = w } else { f.others.insert(code, w) }
+}
+
+/// Proportional spaces are narrow, so tabs get their own width.
+pub fn Face.set_tab(mut f: Face, w: f32) { f.tab = w }
+
+/// How much closer (below 0) or further apart the ASCII characters `a` and `b` are than their widths.
+pub fn Face.set_kern(mut f: Face, a: u32, b: u32, by: f32) {
+    if f.kern.is_empty() { f.kern = Vec.filled(128 * 128, 0.0) }
+    f.kern[(a * 128 + b).to_u64()] = by
+}
+
+pub fn Face.width(f: Face, code: u32) -> f32 { f.ascii[code.to_u64()] }
+
+pub fn Face.knows(f: Face, code: u32) -> bool { code < 128 || f.others.contains(code) }
+
+@derive(Copy)
+pub struct Char { pub code: u32, pub len: u64 }
+
+/// The character at `i`. Broken UTF-8 comes out as one byte, so that a loop always moves on.
+pub fn char_at(d: [u8], i: u64) -> Char {
+    let c = d[i].to_u32()
+    let left = d.len() - i
+    if c < 0x80 { return Char { code: c, len: 1 } }
+    if c >= 0xC0 && c < 0xE0 && left > 1 { return Char { code: ((c & 31) << 6) | tail(d[i + 1]), len: 2 } }
+    if c >= 0xE0 && c < 0xF0 && left > 2 {
+        return Char { code: ((c & 15) << 12) | (tail(d[i + 1]) << 6) | tail(d[i + 2]), len: 3 }
+    }
+    if c >= 0xF0 && left > 3 {
+        return Char { code: ((c & 7) << 18) | (tail(d[i + 1]) << 12) | (tail(d[i + 2]) << 6) | tail(d[i + 3]), len: 4 }
+    }
+    Char { code: 0xFFFD, len: 1 }
+}
+
+priv fn tail(c: u8) -> u32 { (c & 63).to_u32() }
+
+/// How far the character moves the pen which is at `x`, after the character `before` (0 for none).
+pub fn Face.advance(f: Face, before: u32, c: Char, x: f64) -> f64 {
+    let own = f.own(c, x)
+    if f.kern.is_empty() || before >= 128 || c.code >= 128 { return own }
+    own + f.kern[(before * 128 + c.code).to_u64()].to_f64()
+}
+
+priv fn Face.own(f: Face, c: Char, x: f64) -> f64 {
+    if c.code == '\t' {
+        let tab = f.tab.to_f64()
+        return tab - (x - std.f64.floor(x / tab) * tab)
+    }
+    if c.code < 128 { return f.ascii[c.code.to_u64()].to_f64() }
+    if (c.code >= 0x300 && c.code < 0x370) || c.code == 0x200D || c.code == 0xFE0F { return 0.0 }
+    if f.others.get_view(c.code) is .Some(w) { return w.to_f64() }
+    let guess: u64 = 'n'
+    f.ascii[guess].to_f64()
+}
+
+pub fn Face.x_of(f: Face, d: [u8], byte: u64) -> f64 {
+    let x: f64 = 0.0
+    let i: u64 = 0
+    let before: u32 = 0
+    while i < byte && i < d.len() {
+        let c = char_at(d, i)
+        x += f.advance(before, c, x)
+        before = c.code
+        i += c.len
+    }
+    x
+}
+
+/// The gap between two characters which is nearest to `x`.
+pub fn Face.byte_at(f: Face, d: [u8], x: f64) -> u64 {
+    let at: f64 = 0.0
+    let i: u64 = 0
+    let before: u32 = 0
+    while i < d.len() {
+        let c = char_at(d, i)
+        let w = f.advance(before, c, at)
+        before = c.code
+        if x < at + w / 2.0 { return i }
+        at += w
+        i += c.len
+    }
+    i
+}

@@ -1,0 +1,90 @@
+namespace vein.editor
+
+priv fn all(e: Editor) -> str { std.text.from_utf8_lossy(e.text.slice(0, e.text.len())) }
+
+test "typing is undone at once, a move starts a new step" {
+    let e = Editor.open(b"")
+    e.insert(b"a", true)
+    e.insert(b"b", true)
+    e.move_by(.Left, false)
+    e.insert(b"c", true)
+    assert all(e) == "acb"
+    e.undo_step()
+    assert all(e) == "ab" && e.caret == 1
+    e.undo_step()
+    assert all(e) == ""
+    e.redo_step()
+    e.redo_step()
+    assert all(e) == "acb"
+}
+
+test "backspace deletes a whole character" {
+    let e = Editor.open("aü日")
+    e.move_by(.End, false)
+    e.delete(.Left)
+    assert all(e) == "aü"
+    e.delete(.Left)
+    assert all(e) == "a"
+}
+
+test "up and down keep the column over a short line" {
+    let e = Editor.open(b"long line\nab\nlong line")
+    e.place(7, false)
+    e.move_lines(1, false)
+    assert e.caret == 12
+    e.move_lines(1, false)
+    assert e.caret_x() == 56.0 && e.line() == 2
+    e.move_lines(5, false)
+    assert e.caret == e.text.len()
+}
+
+test "a new line keeps the indentation" {
+    let e = Editor.open(b"    x")
+    e.move_by(.End, false)
+    e.insert_line()
+    assert all(e) == "    x\n    "
+}
+
+test "typing replaces the selection and undo brings it back" {
+    let e = Editor.open(b"one two")
+    e.place(5, false)
+    e.select_word()
+    assert e.selection() == (4, 7)
+    e.insert(b"2", true)
+    assert all(e) == "one 2"
+    e.undo_step()
+    assert all(e) == "one two" && e.selection() == (4, 7)
+}
+
+test "a proportional face maps x to characters and back" {
+    let f = vein.face.Face.fixed(8.0)
+    f.set('i', 3.0)
+    f.set('W', 14.0)
+    f.set(0x65E5, 16.0)
+    let line = "iW\t日i"
+    assert f.x_of(line, 2) == 17.0
+    assert f.x_of(line, 3) == 32.0
+    assert f.x_of(line, line.len()) == 51.0
+    assert f.byte_at(line, 4.0) == 1 && f.byte_at(line, 15.0) == 2
+    f.set_kern('i', 'W', -1.0)
+    assert f.x_of(line, 2) == 16.0 && f.x_of(line, 3) == 32.0
+    assert f.byte_at(line, 44.0) == 6 && f.byte_at(line, 900.0) == line.len()
+}
+
+test "the lexer finds keywords, strings and comments" {
+    let out: Vec<vein.syntax.Span> = []
+    vein.syntax.spans("let a = \"x\\\"y\" // z", mut out)
+    assert out[0].kind == .Word && out[1].kind == .Plain
+    assert out[3] == vein.syntax.Span { from: 8, to: 14, kind: .Text }
+    assert out[4].kind == .Comment
+}
+
+test "a glide lands on its target and keeps its place when redirected" {
+    let g = vein.glide.Glide.new(24.0)
+    g.aim(100.0, 1_000)
+    let mid = g.at(50_000_000)
+    assert mid > 1.0 && mid < 99.0
+    g.aim(-50.0, 50_000_000)
+    assert (g.at(50_000_000) - mid).abs() < 0.001
+    assert (g.at(3_000_000_000) + 50.0).abs() < 0.001
+}
